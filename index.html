@@ -218,6 +218,13 @@ const CATEGORIES = {
 
 // ── UTILS ─────────────────────────────────────────────
 const $ = id => document.getElementById(id);
+// Like parseFloat, but accepts "," as decimal and throws on empty/invalid input,
+// so every calculator shows "Error" instead of "NaN" or "Infinity".
+const num = v => {
+  const n = typeof v === 'number' ? v : parseFloat(String(v).replace(',', '.'));
+  if (!isFinite(n)) throw new Error('invalid number');
+  return n;
+};
 const mk = (tag, cls, html='') => {
   const el = document.createElement(tag);
   if (cls) el.className = cls;
@@ -278,15 +285,103 @@ function resultBig(val='—', sub='') {
 }
 
 // ── BUILD TABS ─────────────────────────────────────────
+// Scientific helpers (trig in degrees, like the desktop version)
+const SCI = {
+  sin: x => Math.sin(x*Math.PI/180),
+  cos: x => Math.cos(x*Math.PI/180),
+  tan: x => Math.tan(x*Math.PI/180),
+  log: Math.log10, ln: Math.log, sqrt: Math.sqrt, abs: Math.abs,
+  fact: n => {
+    if (n < 0 || !Number.isInteger(n) || n > 170) throw new Error('fact');
+    let r = 1; for (let i = 2; i <= n; i++) r *= i; return r;
+  },
+  PI: Math.PI, E: Math.E,
+};
+
+// Turns what the user sees ("2×sin(30)+√(9)−5%") into a safe JS expression
+function evaluate(display) {
+  let e = display
+    .replace(/×/g,'*').replace(/÷/g,'/').replace(/−/g,'-')
+    .replace(/√/g,'sqrt').replace(/n!/g,'fact').replace(/π/g,'PI')
+    .replace(/(?<![A-Za-z])e(?![A-Za-z])/g,'E')
+    // "200+10%" = 220 and "200-10%" = 180, like a pocket calculator
+    .replace(/(\d+(?:\.\d+)?)([+\-])(\d+(?:\.\d+)?)%/g,'$1$2($1*$3/100)')
+    .replace(/(\d+(?:\.\d+)?)%/g,'($1/100)')
+    .replace(/\^/g,'**');
+  // implicit multiplication: 2π, 2(3), (1)(2), 3sin(30)
+  e = e.replace(/(\d|\)|PI|E)(?=\(|[a-zA-Z])/g, '$1*');
+  // auto-close missing brackets
+  const open = (e.match(/\(/g)||[]).length - (e.match(/\)/g)||[]).length;
+  if (open > 0) e += ')'.repeat(open);
+  // allow only known names
+  const names = e.match(/[A-Za-z]+/g) || [];
+  if (names.some(n => !(n in SCI))) throw new Error('bad');
+  if (!/^[\d+\-*/().\sA-Za-z]*$/.test(e)) throw new Error('bad');
+  const keys = Object.keys(SCI);
+  const r = Function(...keys, '"use strict"; return (' + e + ')')(...keys.map(k => SCI[k]));
+  if (typeof r !== 'number' || !isFinite(r)) throw new Error('nan');
+  return num(r.toPrecision(12)).toString();
+}
+
+let basicKeyHandler = null;
+
 function buildBasic() {
   const div = mk('div','tab-content', '');
-  let expr = ''; let history = [];
+  let expr = ''; let history = []; let justEvaluated = false;
 
   const dispBox = mk('div','display-box');
-  dispBox.innerHTML = '<div class="display-label">Basic Calculator</div>';
+  dispBox.innerHTML = '<div class="display-label">Basic Calculator · keyboard &amp; numpad supported</div>';
+  const prev = mk('div','display-label'); prev.style.minHeight = '14px';
   const inp = mk('input','display-input');
-  inp.readOnly = true; inp.value = '0';
-  dispBox.appendChild(inp); div.appendChild(dispBox);
+  inp.readOnly = true; inp.value = '0'; inp.tabIndex = -1;
+  inp.setAttribute('aria-live','polite');
+  dispBox.appendChild(prev); dispBox.appendChild(inp); div.appendChild(dispBox);
+
+  const show = () => { inp.value = expr || '0'; inp.scrollLeft = inp.scrollWidth; };
+  const isOp = t => ['+','−','×','÷','^'].includes(t);
+
+  function input(tok) {
+    if (inp.value === 'Error') { expr = ''; }
+    if (justEvaluated) {
+      // a digit after "=" starts a new calculation; an operator continues from the result
+      if (!isOp(tok) && tok !== '%') { prev.textContent = ''; expr = ''; }
+      justEvaluated = false;
+    }
+    // replace a trailing operator instead of stacking "+×"
+    if (isOp(tok) && tok !== '−' && isOp(expr.slice(-1))) expr = expr.slice(0,-1);
+    if (tok === '.') {
+      const lastNum = expr.split(/[^\d.]/).pop();
+      if (lastNum.includes('.')) return;
+      if (lastNum === '') tok = '0.';
+    }
+    expr += tok; show();
+  }
+
+  function clearAll() { expr = ''; prev.textContent = ''; justEvaluated = false; show(); }
+  function backspace() {
+    if (justEvaluated || inp.value === 'Error') { clearAll(); return; }
+    // remove whole function names like "sin(" in one press
+    const m = expr.match(/(sin\(|cos\(|tan\(|log\(|ln\(|abs\(|n!\(|√\(|1\/\()$/);
+    expr = m ? expr.slice(0, -m[0].length) : expr.slice(0,-1);
+    show();
+  }
+  function equals() {
+    if (!expr) return;
+    try {
+      const res = evaluate(expr);
+      history.unshift(`${expr} = ${res}`);
+      if (history.length>5) history.pop();
+      histBox.innerHTML = '';
+      history.forEach(h => {
+        const item = mk('div','history-item'); item.textContent = h;
+        item.style.cursor = 'pointer'; item.title = 'Use this result';
+        item.onclick = () => { expr = h.split(' = ').pop(); justEvaluated = true; show(); };
+        histBox.appendChild(item);
+      });
+      prev.textContent = expr + ' =';
+      expr = res; justEvaluated = true; show();
+    } catch { inp.value = 'Error'; expr = ''; justEvaluated = false; }
+  }
 
   // Scientific
   const sciToggle = mk('button','sci-toggle', '  Scientific  ▼');
@@ -294,16 +389,13 @@ function buildBasic() {
   const sciGrid = mk('div','sci-grid');
   const sciBtns = [
     ['sin(','cos(','tan(','log(','ln('],
-    ['Math.sqrt(','π','e','^','Math.abs('],
-    ['(',')', 'factorial(','1/(',''],
+    ['√(','π','e','^','abs('],
+    ['(',')','n!(','1/(',''],
   ];
   sciBtns.flat().forEach(s => {
     if (!s) return;
-    const b = mk('button','btn-sci', s==='π'?'π':s==='e'?'e':s);
-    b.onclick = () => {
-      const val = s==='π'?'Math.PI':s==='e'?'Math.E':s;
-      expr += val; inp.value = expr || '0';
-    };
+    const b = mk('button','btn-sci'); b.textContent = s;
+    b.onclick = () => input(s);
     sciGrid.appendChild(b);
   });
   div.appendChild(sciGrid);
@@ -321,34 +413,47 @@ function buildBasic() {
     ['1','num'],['2','num'],['3','num'],['+','op'],
     ['00','num'],['0','num'],['.','num'],['=','op'],
   ];
+  const btnByLabel = {};
   btns.forEach(([label, kind]) => {
     const b = mk('button',`btn btn-${kind}`, label);
     b.onclick = () => {
-      if (label==='C') { expr=''; inp.value='0'; }
-      else if (label==='⌫') { expr=expr.slice(0,-1); inp.value=expr||'0'; }
-      else if (label==='=') {
-        try {
-          let e = expr.replace(/×/g,'*').replace(/÷/g,'/').replace(/−/g,'-').replace(/\^/g,'**');
-          // support factorial
-          e = e.replace(/factorial\((\d+)\)/g, (_,n) => {
-            let r=1; for(let i=2;i<=+n;i++) r*=i; return r;
-          });
-          const r = Function('"use strict"; return ('+e+')')();
-          const res = parseFloat(r.toFixed(10)).toString();
-          history.unshift(`${expr} = ${res}`);
-          if (history.length>5) history.pop();
-          histBox.innerHTML = history.map(h=>`<div class="history-item">${h}</div>`).join('');
-          expr = res; inp.value = res;
-        } catch { inp.value='Error'; expr=''; }
-      } else {
-        const map = {'÷':'/','×':'*','−':'-'};
-        expr += map[label]||label;
-        inp.value = expr;
-      }
+      if (label==='C') clearAll();
+      else if (label==='⌫') backspace();
+      else if (label==='=') equals();
+      else input(label);
     };
+    btnByLabel[label] = b;
     grid.appendChild(b);
   });
   div.appendChild(grid);
+
+  // Keyboard + numpad. e.key covers the main keys and the numpad with Num Lock on;
+  // e.code covers the numpad with Num Lock off and locales where the numpad decimal is ",".
+  const CODE_MAP = {
+    Numpad0:'0',Numpad1:'1',Numpad2:'2',Numpad3:'3',Numpad4:'4',
+    Numpad5:'5',Numpad6:'6',Numpad7:'7',Numpad8:'8',Numpad9:'9',
+    NumpadDecimal:'.',NumpadComma:'.',NumpadAdd:'+',NumpadSubtract:'−',
+    NumpadMultiply:'×',NumpadDivide:'÷',NumpadEnter:'=',
+  };
+  const KEY_MAP = { '+':'+','-':'−','*':'×','x':'×','/':'÷',':':'÷','.':'.',',':'.',
+    '=':'=','Enter':'=','Backspace':'⌫','Escape':'C','Delete':'C','%':'%',
+    '(':'(',')':')','^':'^' };
+  basicKeyHandler = e => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return false;
+    let tok = CODE_MAP[e.code];
+    if (!tok) tok = /^\d$/.test(e.key) ? e.key : KEY_MAP[e.key];
+    if (!tok) return false;
+    e.preventDefault();
+    const b = btnByLabel[tok];
+    if (b) {
+      b.click();
+      b.style.filter = 'brightness(1.4)'; b.style.transform = 'scale(0.92)';
+      setTimeout(() => { b.style.filter = ''; b.style.transform = ''; }, 110);
+    } else {
+      input(tok);
+    }
+    return true;
+  };
 
   // History
   const hWrap = mk('div','history-box');
@@ -404,9 +509,9 @@ function buildConverter() {
   convInputBox.appendChild(valInp);
   const cvtBtn = accentBtn('Convert →', () => {
     try {
-      const v = parseFloat(valInp.value);
+      const v = num(valInp.value);
       const r = CATEGORIES[selectedCat][selectedConv](v);
-      resLbl.textContent = parseFloat(r.toFixed(6)).toLocaleString();
+      resLbl.textContent = num(r.toFixed(6)).toLocaleString();
     } catch { resLbl.textContent = 'Error'; }
   });
   convInputBox.appendChild(cvtBtn);
@@ -436,8 +541,8 @@ function buildPercentage() {
     const res = mk('div','pct-result','—');
     eq.onclick = () => {
       try {
-        const vals = inputs.map(i=>parseFloat(i.value));
-        res.textContent = parseFloat(calcFn(...vals).toFixed(4)) + (title.includes('%')||title.includes('Change')?'%':'');
+        const vals = inputs.map(i=>num(i.value));
+        res.textContent = num(calcFn(...vals).toFixed(4)) + (title.includes('%')||title.includes('Change')?'%':'');
         res.style.color = 'var(--accent)';
       } catch { res.textContent='Error'; res.style.color='var(--red)'; }
     };
@@ -484,7 +589,7 @@ function buildFitness() {
   const bmiBarBg = mk('div','bmi-bar-bg'); const bmiBarFill = mk('div','bmi-bar-fill'); bmiBarBg.appendChild(bmiBarFill); bmiDiv.appendChild(bmiBarBg);
   bmiDiv.appendChild(accentBtn('Calculate BMI', () => {
     try {
-      let h = parseFloat(bmiH.inp.value), w = parseFloat(bmiW.inp.value);
+      let h = num(bmiH.inp.value), w = num(bmiW.inp.value);
       if (bmiUnit.get()==='lbs/in') { h*=2.54; w*=0.453592; } else { h/=100; }
       const bmi = w/(h*h);
       bmiRes.textContent = 'BMI: ' + bmi.toFixed(1);
@@ -514,7 +619,7 @@ function buildFitness() {
   const calRes = mk('div','result-big','—'); calDiv.appendChild(calRes);
   calDiv.appendChild(accentBtn('Calculate', () => {
     try {
-      let h=parseFloat(calH.inp.value), w=parseFloat(calW.inp.value), age=parseFloat(calAge.inp.value);
+      let h=num(calH.inp.value), w=num(calW.inp.value), age=num(calAge.inp.value);
       if (calUnit.get()==='lbs/in') { h*=2.54; w*=0.453592; }
       const bmr = calGender.get()==='Male' ? 10*w+6.25*h-5*age+5 : 10*w+6.25*h-5*age-161;
       const mults = {Sedentary:1.2,Light:1.375,Moderate:1.55,Active:1.725,'Very Active':1.9};
@@ -535,7 +640,7 @@ function buildFitness() {
   const proRes = mk('div','result-big','—'); proDiv.appendChild(proRes);
   proDiv.appendChild(accentBtn('Calculate', () => {
     try {
-      let w = parseFloat(proW.inp.value);
+      let w = num(proW.inp.value);
       if (proUnit.get()==='lbs') w*=0.453592;
       const mults = {'Lose Fat':1.8,'Maintain':1.6,'Build Muscle':2.2,'Athlete':2.6};
       proRes.textContent = Math.round(w * mults[proGoal.get()]) + 'g / day';
@@ -562,7 +667,7 @@ function buildFitness() {
   macDiv.appendChild(macBox);
   macDiv.appendChild(accentBtn('Calculate Macros', () => {
     try {
-      const cals = parseFloat(macCal.inp.value);
+      const cals = num(macCal.inp.value);
       const [p,c,f] = macSplits[macGoal.get()];
       macRows[0].textContent = Math.round(cals*p/4)+'g';
       macRows[1].textContent = Math.round(cals*c/4)+'g';
@@ -583,7 +688,7 @@ function buildFitness() {
   const watRes = mk('div','result-big','—'); watDiv.appendChild(watRes);
   watDiv.appendChild(accentBtn('Calculate', () => {
     try {
-      let w = parseFloat(watW.inp.value);
+      let w = num(watW.inp.value);
       if (watUnit.get()==='lbs') w*=0.453592;
       const mults = {Low:30,Moderate:35,High:40,Athlete:45};
       const ml = w * mults[watAct.get()];
@@ -609,7 +714,7 @@ function buildFitness() {
   const bfCat = mk('div','result-sub',''); bfDiv.appendChild(bfCat);
   bfDiv.appendChild(accentBtn('Calculate Body Fat', () => {
     try {
-      const toCm = v => bfUnit.get()==='cm' ? parseFloat(v) : parseFloat(v)*2.54;
+      const toCm = v => bfUnit.get()==='cm' ? num(v) : num(v)*2.54;
       const neck=toCm(bfNeck.inp.value), waist=toCm(bfWaist.inp.value), h=toCm(bfH.inp.value);
       let bf;
       if (bfGender.get()==='Male') {
@@ -637,7 +742,7 @@ function buildFitness() {
   const iwRes = mk('div','result-big','—'); iwDiv.appendChild(iwRes);
   iwDiv.appendChild(accentBtn('Calculate', () => {
     try {
-      let h = parseFloat(iwH.inp.value);
+      let h = num(iwH.inp.value);
       const hIn = iwUnit.get()==='cm' ? h/2.54 : h;
       const over = hIn - 60;
       const devine = iwGender.get()==='Male' ? 50+2.3*over : 45.5+2.3*over;
@@ -666,7 +771,7 @@ function buildFitness() {
   rmDiv.appendChild(rmBox);
   rmDiv.appendChild(accentBtn('Calculate 1RM', () => {
     try {
-      const w=parseFloat(rmW.inp.value), r=parseFloat(rmR.inp.value);
+      const w=num(rmW.inp.value), r=num(rmR.inp.value);
       const oneRM = w*(1+r/30);
       const u = rmUnit.get();
       pcts.forEach((p,i) => { rmRows[i].textContent = (oneRM*p/100).toFixed(1)+' '+u; });
@@ -690,7 +795,7 @@ function buildFitness() {
   hrDiv.appendChild(hrBox);
   hrDiv.appendChild(accentBtn('Calculate Zones', () => {
     try {
-      const age=parseFloat(hrAge.inp.value), maxHR=220-age;
+      const age=num(hrAge.inp.value), maxHR=220-age;
       const rhr = parseFloat(hrRest.inp.value) || null;
       const pcts = [[.50,.60],[.60,.70],[.70,.80],[.80,.90],[.90,1.0]];
       pcts.forEach(([lo,hi],i) => {
@@ -721,7 +826,8 @@ function buildLoan() {
   });
   div.appendChild(accentBtn('Calculate', () => {
     try {
-      const P=parseFloat(loanAmt.inp.value), r=parseFloat(loanRate.inp.value)/100/12, n=parseInt(loanMo.inp.value);
+      const P=num(loanAmt.inp.value), r=num(loanRate.inp.value)/100/12, n=Math.round(num(loanMo.inp.value));
+      if (n <= 0) throw new Error('months');
       const monthly = r===0 ? P/n : P*r*(1+r)**n/((1+r)**n-1);
       const total=monthly*n, interest=total-P;
       [monthly,total,interest].forEach((v,i) => resVals[i].textContent=v.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,',')+' €');
@@ -759,6 +865,37 @@ TABS.forEach((tab, i) => {
   content.classList.toggle('active', i===0);
   $('mainContent').appendChild(content);
   tabContents.push(content);
+});
+
+const tabBtns = document.querySelectorAll('.tab-btn');
+tabBtns.forEach((b, i) => {
+  b.setAttribute('role','button'); b.tabIndex = 0;
+  b.title = `${TABS[i].label} (Alt+${i+1})`;
+  b.addEventListener('keydown', e => { if (e.key==='Enter' || e.key===' ') { e.preventDefault(); b.click(); } });
+  b.addEventListener('click', () => { activeTab = i; });
+});
+
+// Enter in any form field presses the nearest Calculate / Convert / "=" button
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.readOnly) return;
+  let el = e.target;
+  while (el && el !== document.body) {
+    const btn = el.querySelector && el.querySelector('.accent-btn, .pct-eq');
+    if (btn) { e.preventDefault(); btn.click(); return; }
+    el = el.parentElement;
+  }
+});
+
+document.addEventListener('keydown', e => {
+  // Alt+1..5 switches tabs
+  if (e.altKey && /^[1-5]$/.test(e.key)) { e.preventDefault(); tabBtns[+e.key-1].click(); return; }
+  if (activeTab !== 0 || !basicKeyHandler) return;
+  // don't hijack typing in a real input field
+  const t = e.target;
+  if (t && (t.tagName==='INPUT' && !t.readOnly || t.tagName==='TEXTAREA' || t.tagName==='SELECT' || t.isContentEditable)) return;
+  // Enter/Space on a focused button should not double-fire
+  if (t && t.tagName==='BUTTON' && (e.key==='Enter' || e.key===' ')) { e.preventDefault(); }
+  basicKeyHandler(e);
 });
 </script>
 </body>

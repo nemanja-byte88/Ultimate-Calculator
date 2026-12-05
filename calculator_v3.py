@@ -1,5 +1,9 @@
 import tkinter as tk
 import math
+import re
+
+# Keyboard handlers per tab index (filled in by tab builders)
+KEY_HANDLERS = {}
 
 # ─── COLORS ─────────────────────────────────────────
 BG        = "#0f0f11"
@@ -715,13 +719,21 @@ def build_calculator(parent):
     sci_visible = tk.BooleanVar(value=False)
     history = []
 
-    def press(val): expression.set(expression.get() + str(val))
+    def press(val):
+        cur = expression.get()
+        if cur == "Error": cur = ""
+        expression.set(cur + str(val))
     def clear(): expression.set("")
-    def backspace(): expression.set(expression.get()[:-1])
+    def backspace():
+        cur = expression.get()
+        expression.set("" if cur == "Error" else cur[:-1])
 
     def calculate():
         try:
             expr = expression.get().replace("×","*").replace("÷","/").replace("−","-").replace("^","**")
+            # "200+10%" = 220, "200-10%" = 180, "50%" = 0.5
+            expr = re.sub(r"(\d+(?:\.\d+)?)([+\-])(\d+(?:\.\d+)?)%", r"\1\2(\1*\3/100)", expr)
+            expr = re.sub(r"(\d+(?:\.\d+)?)%", r"(\1/100)", expr)
             result = eval(expr, {"__builtins__": {}}, {
                 "sin": lambda x: math.sin(math.radians(x)),
                 "cos": lambda x: math.cos(math.radians(x)),
@@ -761,8 +773,10 @@ def build_calculator(parent):
     disp_frame.pack(fill="x", padx=12, pady=(12,6))
     tk.Label(disp_frame, text="Basic Calculator", bg=DISPLAY,
              fg=FG_DIM, font=("Helvetica", 10)).pack(anchor="e")
+    # read-only: typing is handled by on_key below, so keys never land twice
     tk.Entry(disp_frame, textvariable=expression, font=("Helvetica", 32),
-             justify="right", bg=DISPLAY, fg=FG, bd=0,
+             justify="right", bg=DISPLAY, fg=FG, bd=0, state="readonly",
+             readonlybackground=DISPLAY, takefocus=0,
              insertbackground=ACCENT).pack(fill="x")
 
     sci_btn = tk.Button(frame, text="  Scientific  ▼", font=("Helvetica", 11),
@@ -816,6 +830,31 @@ def build_calculator(parent):
     hist_text = tk.Text(hist_frame, bg=BG3, fg=FG_DIM, font=("Helvetica", 11),
                         height=3, bd=0, state="disabled", wrap="none")
     hist_text.pack(fill="x", padx=8, pady=(0,6))
+
+    # Keyboard + numpad. Numpad keys arrive as KP_* keysyms; with Num Lock on
+    # event.char holds the digit/operator, so both are checked.
+    KP = {"KP_0":"0","KP_1":"1","KP_2":"2","KP_3":"3","KP_4":"4","KP_5":"5",
+          "KP_6":"6","KP_7":"7","KP_8":"8","KP_9":"9","KP_Decimal":".",
+          "KP_Separator":".","KP_Add":"+","KP_Subtract":"-",
+          "KP_Multiply":"*","KP_Divide":"/"}
+    def on_key(event):
+        ks, ch = event.keysym, event.char
+        if ks in ("Return", "KP_Enter") or ch == "=":
+            calculate()
+        elif ks == "BackSpace":
+            backspace()
+        elif ks in ("Escape", "Delete"):
+            clear()
+        elif ks in KP:
+            press(KP[ks])
+        elif ch and ch in "0123456789.+-*/()^%":
+            press(ch)
+        elif ch == ",":
+            press(".")
+        else:
+            return
+        return "break"
+    KEY_HANDLERS[0] = on_key
 
 # ─── TAB 2: CONVERTER ───────────────────────────────
 def build_converter(parent):
@@ -1105,5 +1144,19 @@ for i, (icon, name, builder, color) in enumerate(tabs_config):
     tab_contents.append(c)
     builder(c)
 
+def on_root_key(event):
+    handler = KEY_HANDLERS.get(active_tab.get())
+    if handler is None:
+        return
+    # leave typing in other editable fields alone
+    if isinstance(event.widget, tk.Entry) and str(event.widget.cget("state")) == "normal":
+        return
+    return handler(event)
+
+root.bind_all("<Key>", on_root_key)
+for i in range(len(tabs_config)):
+    root.bind_all(f"<Alt-Key-{i+1}>", lambda e, x=i: switch_tab(x))
+
 switch_tab(0)
+root.focus_force()
 root.mainloop()
